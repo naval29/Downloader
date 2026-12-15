@@ -79,14 +79,16 @@ jobs:
           if not text:
               sys.exit("No input provided.")
 
-          # Find every https://... token (stops at whitespace or a quote)
-          candidates = re.findall(r"https://[^\s"\x27]+", text)
+          # Find every https://... token (stops at whitespace or a quote).
+          # Note: the double quote inside the character class is escaped so the
+          # raw string does not terminate early (that caused the SyntaxError).
+          candidates = re.findall(r"https://[^\s\"]+", text)
           if not candidates:
               sys.exit("No HTTPS URL found in the input. If you pasted a command, make sure it contains an https:// link.")
 
           url = candidates[0]
           # Trim trailing quotes/commas that regex may have swept in
-          url = url.rstrip("\x27\",")
+          url = url.rstrip("\",")
 
           try:
               parsed = urlsplit(url)
