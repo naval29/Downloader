@@ -1,0 +1,328 @@
+name: Video Downloader
+
+on:
+  workflow_dispatch:
+    inputs:
+      download_command:
+        description: "Paste your full N_m3u8DL-RE command"
+        required: true
+        type: string
+      host_minutes:
+        description: "Minutes to keep the download link alive (default 10)"
+        required: false
+        default: "10"
+        type: string
+
+concurrency:
+  group: video-downloader-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  download:
+    name: Download & Host Video (10m)
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    steps:
+      - name: Prepare workspace and limits
+        shell: pwsh
+        env:
+          RAW_MINUTES: ${{ inputs.host_minutes }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $minutes = 10
+          if ($env:RAW_MINUTES -match '^\d+$') { $minutes = [int]$env:RAW_MINUTES }
+          if ($minutes -lt 1) { $minutes = 1 }
+          if ($minutes -gt 60) { $minutes = 60 }
+          "HOST_MINUTES=$minutes" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          New-Item -ItemType Directory -Path 'C:\tools','C:\downloads','C:\temp_dl','C:\cloudflared','C:\server' -Force | Out-Null
+
+          @(
+            '## :hourglass: Preparing video downloader',
+            '',
+            "Installing tools and downloading your video. Once ready, the link will stay active for **$minutes minutes**."
+          ) -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Download and extract Tools.zip from Google Drive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipUrl = 'https://drive.usercontent.google.com/download?id=1ybJcpIW5IXaMKmcL47EM1J0oa-XE8Czz&export=download&confirm=t'
+          $zipPath = Join-Path $env:RUNNER_TEMP 'Tools.zip'
+
+          curl.exe -sSL --retry 3 --retry-delay 2 -o $zipPath $zipUrl
+          if (-not (Test-Path $zipPath)) { throw 'Tools.zip download failed' }
+
+          $fs = [System.IO.File]::OpenRead($zipPath)
+          try {
+            $b1 = $fs.ReadByte(); $b2 = $fs.ReadByte(); $len = $fs.Length
+          } finally { $fs.Close() }
+          if ($b1 -ne 0x50 -or $b2 -ne 0x4B -or $len -lt 1MB) {
+            throw "Downloaded file is not a valid ZIP ($len bytes). Ensure Drive sharing is set to Anyone with the link."
+          }
+
+          Expand-Archive -Path $zipPath -DestinationPath 'C:\tools' -Force
+
+          # Flatten nested Tools\ folder if present
+          if (Test-Path 'C:\tools\Tools') {
+            Get-ChildItem -Path 'C:\tools\Tools' -Force | Move-Item -Destination 'C:\tools' -Force
+            Remove-Item 'C:\tools\Tools' -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+          if (-not (Test-Path 'C:\tools\N_m3u8DL-RE.exe')) { throw 'N_m3u8DL-RE.exe not found in Tools.zip' }
+          if (-not (Test-Path 'C:\tools\mp4decrypt.exe')) { Write-Host '::warning::mp4decrypt.exe not found' }
+
+          'C:\tools' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Get-ChildItem 'C:\tools' | Select-Object Name, Length | Format-Table | Out-String | Write-Host
+
+      - name: Install FFmpeg package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+
+          if (Test-Path 'C:\tools\appender.txt') {
+            $lines = Get-Content 'C:\tools\appender.txt'
+            if ($lines.Count -ge 2) { Write-Host "appender.txt line 2: $($lines[1])" }
+          }
+
+          # Install FFmpeg using the package command from appender.txt (non-interactive)
+          winget install -e --id Gyan.FFmpeg --accept-source-agreements --accept-package-agreements --silent
+
+          # Refresh PATH so winget-installed binaries are visible in this session
+          $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
+                      [System.Environment]::GetEnvironmentVariable('Path', 'User') + ';' +
+                      "$env:LOCALAPPDATA\Microsoft\WinGet\Links"
+
+          # Fallback to Chocolatey if winget did not expose ffmpeg in the runner environment
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            Write-Host 'ffmpeg not yet on PATH after winget; installing via Chocolatey fallback...'
+            choco install ffmpeg -y --no-progress
+            $env:Path += ';C:\ProgramData\chocolatey\bin'
+          }
+
+          $ff = Get-Command ffmpeg -ErrorAction SilentlyContinue
+          if (-not $ff) { throw 'FFmpeg installation failed' }
+
+          Split-Path $ff.Source -Parent | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & ffmpeg -version | Select-Object -First 2 | Write-Host
+
+      - name: Download video (non-interactive, default settings)
+        shell: pwsh
+        env:
+          USER_CMD: ${{ inputs.download_command }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $raw = ([string]$env:USER_CMD).Trim()
+          if ([string]::IsNullOrWhiteSpace($raw)) {
+            throw 'No download command was provided.'
+          }
+
+          # Strip leading executable name if the user pasted the full command
+          $argsOnly = $raw -replace '^\s*"?N_m3u8DL-RE(?:\.exe)?"?\s+', ''
+
+          # Force non-interactive default selection so it never prompts for resolution/regulation
+          if ($argsOnly -notmatch '(?i)(^|\s)--auto-select(\s|$)') {
+            $argsOnly += ' --auto-select'
+          }
+          if ($argsOnly -notmatch '(?i)(^|\s)--save-dir(\s|=)') {
+            $argsOnly += ' --save-dir "C:\downloads"'
+          }
+          if ($argsOnly -notmatch '(?i)(^|\s)--tmp-dir(\s|=)') {
+            $argsOnly += ' --tmp-dir "C:\temp_dl"'
+          }
+          if ($argsOnly -notmatch '(?i)(^|\s)--save-name(\s|=)') {
+            $argsOnly += ' --save-name "lecture_video"'
+          }
+
+          Write-Host 'Starting N_m3u8DL-RE...'
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = 'C:\tools\N_m3u8DL-RE.exe'
+          $psi.Arguments = $argsOnly
+          $psi.WorkingDirectory = 'C:\tools'
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardInput = $true
+
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $proc.StandardInput.Close()
+          $proc.WaitForExit()
+
+          if ($proc.ExitCode -ne 0) {
+            throw "N_m3u8DL-RE exited with code $($proc.ExitCode)"
+          }
+
+          $files = Get-ChildItem -Path 'C:\downloads' -File | Where-Object { $_.Extension -notin @('.part', '.tmp') }
+          if (-not $files) {
+            throw 'No output video file was found in C:\downloads'
+          }
+          $files | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length / 1MB, 2)}} | Format-Table | Out-String | Write-Host
+
+      - name: Set up Python and cloudflared
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install aiohttp and download cloudflared
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --disable-pip-version-check --quiet --retries 5 aiohttp==3.10.11
+          Invoke-WebRequest -Uri 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile 'C:\cloudflared\cloudflared.exe' -UseBasicParsing
+          if (-not (Test-Path 'C:\cloudflared\cloudflared.exe')) { throw 'cloudflared download failed' }
+
+      - name: Host temporary download link for 10 minutes and auto-stop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $minutes = [int]$env:HOST_MINUTES
+          $tmp = $env:RUNNER_TEMP
+
+          $serverPy = @'
+          import html
+          import os
+          import time
+          import urllib.parse
+          from pathlib import Path
+          from aiohttp import web
+
+          DOWNLOAD_DIR = Path(r"C:\downloads")
+          EXPIRE_AT = int(os.environ.get("EXPIRE_AT", "0"))
+
+          def list_files():
+              return sorted(
+                  [p for p in DOWNLOAD_DIR.iterdir() if p.is_file() and p.suffix.lower() not in (".part", ".tmp")],
+                  key=lambda p: p.stat().st_mtime,
+                  reverse=True,
+              )
+
+          async def index(request: web.Request) -> web.Response:
+              left = max(0, EXPIRE_AT - int(time.time()))
+              items = []
+              for f in list_files():
+                  mb = f.stat().st_size / (1024 * 1024)
+                  href = "/files/" + urllib.parse.quote(f.name)
+                  items.append(
+                      f'<li><a class="btn" href="{href}" download="{html.escape(f.name)}">'
+                      f'Download {html.escape(f.name)} ({mb:.1f} MB)</a></li>'
+                  )
+              body = f"""<!DOCTYPE html>
+          <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>Video Download</title>
+          <style>
+            body{{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:16px}}
+            .card{{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:24px;max-width:520px;width:100%;text-align:center}}
+            ul{{list-style:none;padding:0;margin:18px 0}}
+            .btn{{display:inline-block;background:#38bdf8;color:#0f172a;font-weight:700;text-decoration:none;padding:12px 20px;border-radius:10px;margin:6px 0;word-break:break-all}}
+            .timer{{color:#fbbf24;font-weight:600;margin-top:8px}}
+          </style></head>
+          <body><div class="card">
+            <h2>Your Video Is Ready</h2>
+            <div class="timer" id="t">Expires in {left // 60}m {left % 60}s</div>
+            <ul>{"".join(items) or "<li>No files found</li>"}</ul>
+          </div>
+          <script>
+            let s = {left};
+            setInterval(() => {{
+              if (s > 0) s--;
+              document.getElementById("t").textContent = "Expires in " + Math.floor(s/60) + "m " + (s%60) + "s";
+            }}, 1000);
+          </script></body></html>"""
+              return web.Response(text=body, content_type="text/html")
+
+          async def serve_file(request: web.Request) -> web.StreamResponse:
+              name = Path(urllib.parse.unquote(request.match_info["name"])).name
+              target = DOWNLOAD_DIR / name
+              if not target.is_file():
+                  return web.Response(text="File not found", status=404)
+              resp = web.FileResponse(target)
+              resp.headers["Content-Disposition"] = f'attachment; filename="{name}"'
+              return resp
+
+          app = web.Application()
+          app.router.add_get("/", index)
+          app.router.add_get("/files/{name}", serve_file)
+          web.run_app(app, host="127.0.0.1", port=8080, print=None)
+          '@
+
+          Set-Content -Path 'C:\server\file_server.py' -Value $serverPy -Encoding utf8
+          $env:EXPIRE_AT = "$([DateTimeOffset]::Now.ToUnixTimeSeconds() + $minutes * 60)"
+
+          $srv = Start-Process -FilePath python -ArgumentList 'C:\server\file_server.py' `
+            -RedirectStandardOutput "$tmp\srv.out" -RedirectStandardError "$tmp\srv.err" -WindowStyle Hidden -PassThru
+          "SRV_PID=$($srv.Id)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          $ok = $false
+          for ($i = 0; $i -lt 20 -and -not $ok; $i++) {
+            Start-Sleep -Seconds 1
+            try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8080/' -TimeoutSec 4; if ($r.StatusCode -eq 200) { $ok = $true } } catch { }
+          }
+          if (-not $ok) {
+            Get-Content "$tmp\srv.err" -Tail 30 -ErrorAction SilentlyContinue | Write-Host
+            throw 'Local file server failed to start'
+          }
+
+          $cf = Start-Process -FilePath 'C:\cloudflared\cloudflared.exe' `
+            -ArgumentList @('tunnel','--url','http://127.0.0.1:8080','--no-autoupdate') `
+            -RedirectStandardOutput "$tmp\cf.out" -RedirectStandardError "$tmp\cf.err" -WindowStyle Hidden -PassThru
+          "CF_PID=$($cf.Id)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          $url = $null
+          $deadline = (Get-Date).AddSeconds(90)
+          while (-not $url -and (Get-Date) -lt $deadline -and -not $cf.HasExited) {
+            Start-Sleep -Seconds 2
+            $text = ''
+            foreach ($f in @("$tmp\cf.out","$tmp\cf.err")) {
+              if (Test-Path $f) { $text += [string](Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue) }
+            }
+            $m = [regex]::Match($text, 'https://[a-z0-9-]+\.trycloudflare\.com')
+            if ($m.Success) { $url = $m.Value }
+          }
+          if (-not $url) {
+            Get-Content "$tmp\cf.out","$tmp\cf.err" -ErrorAction SilentlyContinue | Write-Host
+            throw 'Failed to obtain Cloudflare Quick Tunnel URL'
+          }
+
+          $videoFiles = Get-ChildItem -Path 'C:\downloads' -File | Where-Object { $_.Extension -notin @('.part', '.tmp') }
+          $directLinks = $videoFiles | ForEach-Object {
+            $enc = [System.Uri]::EscapeDataString($_.Name)
+            $mb = [math]::Round($_.Length / 1MB, 2)
+            "- **$($_.Name)** ($mb MB): <$url/files/$enc>"
+          }
+
+          $summary = @(
+            '## :white_check_mark: Your temporary download link is live',
+            '',
+            "**Download Page:** <$url/>",
+            '',
+            '**Direct File Link(s):**',
+            ($directLinks -join "`n"),
+            '',
+            ":warning: **This link will expire and the workspace will stop automatically in $minutes minutes.**"
+          ) -join "`n"
+
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host $summary
+
+          # Keep alive for the configured duration (default 10 minutes), then exit
+          $end = (Get-Date).AddMinutes($minutes)
+          while ((Get-Date) -lt $end) {
+            Start-Sleep -Seconds 15
+            if ($cf.HasExited) {
+              Write-Host 'Cloudflared exited early.'
+              break
+            }
+          }
+          Write-Host 'Hosting window finished. Expiring link and stopping workspace...'
+
+      - name: Cleanup and expire link
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:CF_PID) { Stop-Process -Id $env:CF_PID -Force -ErrorAction SilentlyContinue }
+          if ($env:SRV_PID) { Stop-Process -Id $env:SRV_PID -Force -ErrorAction SilentlyContinue }
+          Get-Process -Name cloudflared -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Remove-Item 'C:\downloads\*','C:\temp_dl\*' -Recurse -Force -ErrorAction SilentlyContinue
+          @('', '## :lock: Link expired & workspace stopped', 'The 10-minute window ended and all temporary files were removed.') -join "`n" |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
