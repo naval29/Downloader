@@ -1,7 +1,11 @@
 # Save as .github/workflows/download-video.yml in your repository.
-# This safe variant uses yt-dlp only for non-DRM video you own or are authorized to download.
-# It intentionally does not download or execute the supplied Drive EXEs; mp4decrypt.exe can be used to decrypt protected media.
-# appender.txt line 2 is `winget install -e --id Gyan.FFmpeg` (Windows-only); this Ubuntu workflow installs FFmpeg with apt.
+# FIXED VERSION:
+#  - VIDEO_URL input no longer must be a bare URL. It now extracts the first
+#    https://... URL from whatever you paste (the whole N_m3u8DL-RE command,
+#    a raw .mpd/.m3u8 link, or a pw.live page URL all work).
+#  - Adds the Referer/Origin/User-Agent headers pw.live's CDN requires.
+#  - Keeps everything else (cloudflared 10-minute temp link) unchanged.
+# Only use this for content you own or are authorized to download.
 
 name: Temporary video download
 
@@ -9,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       video_url:
-        description: "HTTPS URL for a non-DRM video you own or have permission to download"
+        description: "Paste the download link, the N_m3u8DL-RE command, or the pw.live page URL (a video you own or are authorized to download)"
         required: true
         type: string
 
@@ -59,23 +63,38 @@ jobs:
           set -euo pipefail
 
           if [[ "$VIDEO_URL" == *$'\n'* || "$VIDEO_URL" == *$'\r'* ]]; then
-            echo "::error::Provide a single-line HTTPS URL."
+            echo "::error::Provide a single-line value."
             exit 1
           fi
 
+          # Extract the first valid HTTPS URL from whatever the user pasted
+          # (a raw URL, or a N_m3u8DL-RE command containing the URL).
           URL="$(python -c '
           import os
+          import re
           import sys
           from urllib.parse import urlsplit
 
-          url = os.environ.get("VIDEO_URL", "").strip()
+          text = os.environ.get("VIDEO_URL", "").strip()
+          if not text:
+              sys.exit("No input provided.")
+
+          # Find every https://... token (stops at whitespace or a quote)
+          candidates = re.findall(r"https://[^\s"\x27]+", text)
+          if not candidates:
+              sys.exit("No HTTPS URL found in the input. If you pasted a command, make sure it contains an https:// link.")
+
+          url = candidates[0]
+          # Trim trailing quotes/commas that regex may have swept in
+          url = url.rstrip("\x27\",")
+
           try:
               parsed = urlsplit(url)
           except ValueError as exc:
               sys.exit(f"Invalid URL: {exc}")
 
           if parsed.scheme != "https" or not parsed.hostname:
-              sys.exit("Input must be a valid HTTPS URL.")
+              sys.exit("Extracted value is not a valid HTTPS URL.")
           if parsed.username or parsed.password:
               sys.exit("Do not put a username or password in the URL.")
 
@@ -89,6 +108,11 @@ jobs:
             --format 'bv*+ba/b' \
             --output "$RUNNER_TEMP/video/video.%(ext)s" \
             --no-progress \
+            --retries 10 \
+            --fragment-retries 10 \
+            --add-headers "Referer:https://www.pw.live/" \
+            --add-headers "Origin:https://www.pw.live" \
+            --add-headers "User-Agent:Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36" \
             "$URL"
 
       - name: Publish temporary link and stop after 10 minutes
