@@ -1,0 +1,213 @@
+# Save as .github/workflows/download-video.yml in your repository.
+# This safe variant uses yt-dlp only for non-DRM video you own or are authorized to download.
+# It intentionally does not download or execute the supplied Drive EXEs; mp4decrypt.exe can be used to decrypt protected media.
+# appender.txt line 2 is `winget install -e --id Gyan.FFmpeg` (Windows-only); this Ubuntu workflow installs FFmpeg with apt.
+
+name: Temporary video download
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "HTTPS URL for a non-DRM video you own or have permission to download"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    name: Download and share for 10 minutes
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install FFmpeg and cloudflared
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates curl ffmpeg
+
+          sudo install -d -m 0755 /usr/share/keyrings
+          curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg |
+            sudo tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' |
+            sudo tee /etc/apt/sources.list.d/cloudflared.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y cloudflared
+
+      - name: Install yt-dlp
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --upgrade pip yt-dlp
+          "$RUNNER_TEMP/venv/bin/yt-dlp" --version
+
+      - name: Download best available video
+        shell: bash
+        env:
+          VIDEO_URL: ${{ inputs.video_url }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$VIDEO_URL" == *$'\n'* || "$VIDEO_URL" == *$'\r'* ]]; then
+            echo "::error::Provide a single-line HTTPS URL."
+            exit 1
+          fi
+
+          URL="$(python -c '
+          import os
+          import sys
+          from urllib.parse import urlsplit
+
+          url = os.environ.get("VIDEO_URL", "").strip()
+          try:
+              parsed = urlsplit(url)
+          except ValueError as exc:
+              sys.exit(f"Invalid URL: {exc}")
+
+          if parsed.scheme != "https" or not parsed.hostname:
+              sys.exit("Input must be a valid HTTPS URL.")
+          if parsed.username or parsed.password:
+              sys.exit("Do not put a username or password in the URL.")
+
+          print(url, end="")
+          ')"
+          printf '::add-mask::%s\n' "$URL"
+
+          mkdir -p "$RUNNER_TEMP/video"
+          "$RUNNER_TEMP/venv/bin/yt-dlp" \
+            --no-playlist \
+            --format 'bv*+ba/b' \
+            --output "$RUNNER_TEMP/video/video.%(ext)s" \
+            --no-progress \
+            "$URL"
+
+      - name: Publish temporary link and stop after 10 minutes
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set -Eeuo pipefail
+          shopt -s nullglob
+
+          candidates=("$RUNNER_TEMP/video"/video.*)
+          media_files=()
+          for file in "${candidates[@]}"; do
+            [[ -f "$file" ]] || continue
+            case "$file" in
+              *.part|*.ytdl) continue ;;
+            esac
+            media_files+=("$file")
+          done
+
+          if (( ${#media_files[@]} != 1 )); then
+            echo "::error::Expected one completed video file; found ${#media_files[@]}."
+            ls -la "$RUNNER_TEMP/video" || true
+            exit 1
+          fi
+
+          extension="${media_files[0]##*.}"
+          if [[ ! "$extension" =~ ^[A-Za-z0-9]{1,12}$ ]]; then
+            echo "::error::Unexpected video file extension."
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/share"
+          download_name="video.$extension"
+          cp -- "${media_files[0]}" "$RUNNER_TEMP/share/$download_name"
+
+          HTTP_PID=""
+          TUNNEL_PID=""
+          cleanup() {
+            if [[ -n "${TUNNEL_PID:-}" ]]; then
+              kill "$TUNNEL_PID" >/dev/null 2>&1 || true
+              wait "$TUNNEL_PID" 2>/dev/null || true
+            fi
+            if [[ -n "${HTTP_PID:-}" ]]; then
+              kill "$HTTP_PID" >/dev/null 2>&1 || true
+              wait "$HTTP_PID" 2>/dev/null || true
+            fi
+            rm -rf -- "$RUNNER_TEMP/share" "$RUNNER_TEMP/video" || true
+          }
+          trap cleanup EXIT
+
+          python -m http.server 8765 \
+            --bind 127.0.0.1 \
+            --directory "$RUNNER_TEMP/share" \
+            >"$RUNNER_TEMP/http.log" 2>&1 &
+          HTTP_PID=$!
+
+          local_ready=false
+          for _ in {1..20}; do
+            if curl --fail --silent --head --max-time 3 \
+              "http://127.0.0.1:8765/$download_name" >/dev/null 2>&1; then
+              local_ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$local_ready" != true ]]; then
+            cat "$RUNNER_TEMP/http.log" || true
+            echo "::error::The local download server did not start."
+            exit 1
+          fi
+
+          cloudflared tunnel --url http://127.0.0.1:8765 --no-autoupdate \
+            >"$RUNNER_TEMP/cloudflared.log" 2>&1 &
+          TUNNEL_PID=$!
+
+          public_base=""
+          for _ in {1..60}; do
+            public_base="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' \
+              "$RUNNER_TEMP/cloudflared.log" | head -n 1 || true)"
+            if [[ -n "$public_base" ]]; then
+              break
+            fi
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              cat "$RUNNER_TEMP/cloudflared.log" || true
+              echo "::error::cloudflared stopped before it provided a link."
+              exit 1
+            fi
+            sleep 2
+          done
+
+          if [[ -z "$public_base" ]]; then
+            cat "$RUNNER_TEMP/cloudflared.log" || true
+            echo "::error::Timed out waiting for a temporary tunnel URL."
+            exit 1
+          fi
+
+          public_link="$public_base/$download_name"
+          public_ready=false
+          for _ in {1..15}; do
+            if curl --fail --silent --head --max-time 5 \
+              "$public_link" >/dev/null 2>&1; then
+              public_ready=true
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$public_ready" != true ]]; then
+            echo "::error::The temporary URL did not pass its download check."
+            exit 1
+          fi
+
+          {
+            echo "## Temporary video download"
+            echo
+            printf '[Download the video](%s)\n\n' "$public_link"
+            echo "The link is public to anyone who has it. It is available for about 10 minutes, then the runner and tunnel stop."
+            echo "Use a private GitHub repository if you do not want repository readers to see the link in the Actions summary."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "The temporary link is in the Actions job summary. Keeping it alive for 10 minutes."
+          sleep 600
+          echo "The 10-minute sharing window has ended."
