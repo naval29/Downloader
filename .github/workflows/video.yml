@@ -31,15 +31,28 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install FFmpeg, Bento4 (mp4decrypt) and cloudflared
+      - name: Install FFmpeg, mp4decrypt (Bento4) and cloudflared
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ca-certificates curl ffmpeg bento4
+          sudo apt-get install -y ca-certificates curl ffmpeg unzip
 
-          # bento4 provides /usr/bin/mp4decrypt, the default decryption
-          # engine used by N_m3u8DL-RE for Widevine-protected streams.
+          # mp4decrypt comes from the Bento4 SDK. It is NOT in the standard
+          # Ubuntu archive (apt fails with "Unable to locate package bento4"),
+          # so download the official Linux x86_64 SDK zip from the vendor.
+          sudo install -d -m 0755 /opt/bento4
+          curl -fSL --retry 5 \
+            -o /tmp/bento4.zip \
+            "https://www.bok.net/Bento4/binaries/Bento4-SDK-1-6-0-641.x86_64-unknown-linux.zip"
+          sudo unzip -q /tmp/bento4.zip -d /opt/bento4
+
+          BIN="$(find /opt/bento4 -type f -name mp4decrypt | head -n 1)"
+          if [[ -z "$BIN" ]]; then
+            echo "::error::mp4decrypt not found inside the Bento4 SDK zip."
+            exit 1
+          fi
+          sudo ln -sf "$BIN" /usr/local/bin/mp4decrypt
 
           sudo install -d -m 0755 /usr/share/keyrings
           curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg |
