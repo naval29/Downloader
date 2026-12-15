@@ -1,11 +1,10 @@
 # Save as .github/workflows/download-video.yml in your repository.
-# FIXED VERSION:
-#  - VIDEO_URL input no longer must be a bare URL. It now extracts the first
-#    https://... URL from whatever you paste (the whole N_m3u8DL-RE command,
-#    a raw .mpd/.m3u8 link, or a pw.live page URL all work).
-#  - Adds the Referer/Origin/User-Agent headers pw.live's CDN requires.
-#  - Keeps everything else (cloudflared 10-minute temp link) unchanged.
-# Only use this for content you own or are authorized to download.
+# FIXED FOR DRM-PROTECTED STREAMS:
+#  yt-dlp cannot decrypt Widevine DRM ("This video is DRM protected").
+#  This version downloads with N_m3u8DL-RE (official release binary) and
+#  mp4decrypt (Bento4) + ffmpeg, and executes the FULL N_m3u8DL-RE command
+#  you paste — including its --key KID:KEY — exactly as given.
+#  Only use this for content you own or are authorized to download.
 
 name: Temporary video download
 
@@ -13,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       video_url:
-        description: "Paste the download link, the N_m3u8DL-RE command, or the pw.live page URL (a video you own or are authorized to download)"
+        description: "Paste the FULL N_m3u8DL-RE command exactly as copied (it must contain the https:// link and the --key)"
         required: true
         type: string
 
@@ -32,12 +31,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install FFmpeg and cloudflared
+      - name: Install FFmpeg, Bento4 (mp4decrypt) and cloudflared
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ca-certificates curl ffmpeg
+          sudo apt-get install -y ca-certificates curl ffmpeg bento4
+
+          # bento4 provides /usr/bin/mp4decrypt, the default decryption
+          # engine used by N_m3u8DL-RE for Widevine-protected streams.
 
           sudo install -d -m 0755 /usr/share/keyrings
           curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg |
@@ -47,75 +49,94 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cloudflared
 
-      - name: Install yt-dlp
+          mp4decrypt --version
+          ffmpeg -version | head -n 1
+
+      - name: Install N_m3u8DL-RE (latest Linux x64 release)
         shell: bash
         run: |
           set -euo pipefail
-          python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install --upgrade pip yt-dlp
-          "$RUNNER_TEMP/venv/bin/yt-dlp" --version
 
-      - name: Download best available video
+          # Resolve the latest release and pick the linux-x64 tarball asset
+          RELEASE_URL="$(curl -fsSL https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest)"
+          ASSET_URL="$(python -c '
+          import json
+          import sys
+
+          release = json.loads(sys.stdin.read())
+          for asset in release.get("assets", []):
+              name = asset.get("name", "")
+              if "linux-x64" in name and name.endswith(".tar.gz"):
+                  print(asset["browser_download_url"])
+                  break
+          else:
+              sys.exit("Could not find the linux-x64 release asset.")
+          ' <<< "$RELEASE_URL")"
+
+          sudo install -d -m 0755 /opt/nm3u8
+          curl -fSL --retry 5 -o /tmp/nm3u8.tar.gz "$ASSET_URL"
+          sudo tar -xzf /tmp/nm3u8.tar.gz -C /opt/nm3u8
+
+          BIN="$(find /opt/nm3u8 -type f -name 'N_m3u8DL-RE*' -perm -u+x | head -n 1)"
+          if [[ -z "$BIN" ]]; then
+            BIN="$(find /opt/nm3u8 -type f -name 'N_m3u8DL-RE*' | head -n 1)"
+            sudo chmod +x "$BIN"
+          fi
+          sudo ln -sf "$BIN" /usr/local/bin/N_m3u8DL-RE
+
+          N_m3u8DL-RE --version
+
+      - name: Download video (executes your N_m3u8DL-RE command)
         shell: bash
         env:
           VIDEO_URL: ${{ inputs.video_url }}
         run: |
           set -euo pipefail
 
+          # Must be a single line
           if [[ "$VIDEO_URL" == *$'\n'* || "$VIDEO_URL" == *$'\r'* ]]; then
-            echo "::error::Provide a single-line value."
+            echo "::error::Provide a single-line command."
             exit 1
           fi
 
-          # Extract the first valid HTTPS URL from whatever the user pasted
-          # (a raw URL, or a N_m3u8DL-RE command containing the URL).
+          # Extract the https URL just for masking in the logs
           URL="$(python -c '
           import os
           import re
           import sys
-          from urllib.parse import urlsplit
 
           text = os.environ.get("VIDEO_URL", "").strip()
           if not text:
               sys.exit("No input provided.")
 
-          # Find every https://... token (stops at whitespace or a quote).
-          # Note: the double quote inside the character class is escaped so the
-          # raw string does not terminate early (that caused the SyntaxError).
           candidates = re.findall(r"https://[^\s\"]+", text)
           if not candidates:
-              sys.exit("No HTTPS URL found in the input. If you pasted a command, make sure it contains an https:// link.")
+              sys.exit("No HTTPS URL found in the input.")
 
-          url = candidates[0]
-          # Trim trailing quotes/commas that regex may have swept in
-          url = url.rstrip("\",")
-
-          try:
-              parsed = urlsplit(url)
-          except ValueError as exc:
-              sys.exit(f"Invalid URL: {exc}")
-
-          if parsed.scheme != "https" or not parsed.hostname:
-              sys.exit("Extracted value is not a valid HTTPS URL.")
-          if parsed.username or parsed.password:
-              sys.exit("Do not put a username or password in the URL.")
-
-          print(url, end="")
+          print(candidates[0], end="")
           ')"
           printf '::add-mask::%s\n' "$URL"
 
+          # Safety: it must be a single N_m3u8DL-RE command, no command
+          # chaining or substitution, so nothing unexpected gets executed.
+          if [[ ! "$VIDEO_URL" =~ N_m3u8DL-RE[[:space:]] ]]; then
+            echo "::error::The input must be a N_m3u8DL-RE command (e.g. N_m3u8DL-RE \"https://...\" --key KID:KEY ...)."
+            exit 1
+          fi
+          for bad in '&&' '||' ';' '`' '$('; do
+            if [[ "$VIDEO_URL" == *"$bad"* ]]; then
+              echo "::error::Command chaining ('$bad') is not allowed. Paste a single N_m3u8DL-RE command."
+              exit 1
+            fi
+          done
+
           mkdir -p "$RUNNER_TEMP/video"
-          "$RUNNER_TEMP/venv/bin/yt-dlp" \
-            --no-playlist \
-            --format 'bv*+ba/b' \
-            --output "$RUNNER_TEMP/video/video.%(ext)s" \
-            --no-progress \
-            --retries 10 \
-            --fragment-retries 10 \
-            --add-headers "Referer:https://www.pw.live/" \
-            --add-headers "Origin:https://www.pw.live" \
-            --add-headers "User-Agent:Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36" \
-            "$URL"
+          echo "Running: $VIDEO_URL"
+          cd "$RUNNER_TEMP/video"
+          bash -c "$VIDEO_URL"
+
+          # Report what was produced
+          ls -la "$RUNNER_TEMP/video"
 
       - name: Publish temporary link and stop after 10 minutes
         shell: bash
@@ -124,20 +145,31 @@ jobs:
           set -Eeuo pipefail
           shopt -s nullglob
 
-          candidates=("$RUNNER_TEMP/video"/video.*)
+          # N_m3u8DL-RE names the output after the stream (e.g. master.mkv).
+          # Pick the largest completed media file, skipping temp/log files.
           media_files=()
-          for file in "${candidates[@]}"; do
+          for file in "$RUNNER_TEMP/video"/*; do
             [[ -f "$file" ]] || continue
             case "$file" in
-              *.part|*.ytdl) continue ;;
+              *.part|*.ytdl|*.log|*.json|*.mpd|*.m3u8|*.txt) continue ;;
             esac
-            media_files+=("$file")
+            case "${file##*.}" in
+              mkv|mp4|webm|m4v|mov|ts|flv|avi) media_files+=("$file") ;;
+            esac
           done
 
           if (( ${#media_files[@]} != 1 )); then
-            echo "::error::Expected one completed video file; found ${#media_files[@]}."
+            echo "::error::Expected exactly one completed video file; found ${#media_files[@]}."
             ls -la "$RUNNER_TEMP/video" || true
             exit 1
+          fi
+
+          # If a .ts segment file lingers, prefer the muxed container
+          if [[ "${media_files[0]##*.}" == "ts" ]]; then
+            container="$(ls "$RUNNER_TEMP/video"/*.mkv "$RUNNER_TEMP/video"/*.mp4 2>/dev/null | head -n 1 || true)"
+            if [[ -n "$container" ]]; then
+              media_files=("$container")
+            fi
           fi
 
           extension="${media_files[0]##*.}"
